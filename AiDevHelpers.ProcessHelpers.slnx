@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/AiDevHelpers.ProcessHelpers/AiDevHelpers.ProcessHelpers.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/AiDevHelpers.ProcessHelpers.Tests/AiDevHelpers.ProcessHelpers.Tests.csproj" />
+  </Folder>
+</Solution>
