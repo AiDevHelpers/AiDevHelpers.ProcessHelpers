@@ -31,3 +31,15 @@ jobs:
 
       - name: Test
         run: dotnet test AiDevHelpers.ProcessHelpers.slnx --no-build --configuration Release --logger trx
+
+  dev-source-gate:
+    # Required on dev: a PR into dev must come from wip.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require head branch wip for PRs into dev
+        if: github.base_ref == 'dev'
+        run: |
+          if [ "${{ github.head_ref }}" != "wip" ]; then
+            echo "PRs into dev must come from wip (got ${{ github.head_ref }})"
+            exit 1
+          fi
