@@ -1,9 +1,11 @@
+using System.Runtime.Versioning;
 using System.Security.Principal;
 using AiDevHelpers.Common.Processes;
 using Xunit;
 
 namespace AiDevHelpers.Common.Tests;
 
+[SupportedOSPlatform("windows")]
 public sealed class ProcessElevationTests
 {
     [Fact]
