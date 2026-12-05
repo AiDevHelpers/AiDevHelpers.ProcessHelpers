@@ -43,3 +43,28 @@ jobs:
             echo "PRs into dev must come from wip (got ${{ github.head_ref }})"
             exit 1
           fi
+
+  publish:
+    # Pushes the library to GitHub Packages on merges to main.
+    needs: [build-and-test, dev-source-gate]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Nerdbank.GitVersioning needs full history
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Pack
+        run: dotnet pack src/AiDevHelpers.ProcessHelpers/AiDevHelpers.ProcessHelpers.csproj -c Release -o nupkgs
+
+      - name: Push to GitHub Packages
+        run: dotnet nuget push "nupkgs/*.nupkg" --source "https://nuget.pkg.github.com/AiDevHelpers/index.json" --api-key ${{ secrets.GITHUB_TOKEN }} --skip-duplicate
