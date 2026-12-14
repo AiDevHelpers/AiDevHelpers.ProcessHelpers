@@ -70,7 +70,12 @@ public sealed class ProgressPulseTests
         using var cancel = new CancellationTokenSource();
 
         var run = pulse.RunAsync(cancel.Token);
-        await Task.Delay(120);
+        // Wait for the notes rather than a fixed delay: a loaded machine can run the 20 ms timer late.
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+        while (sink.Notes.Count < 2 && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
         cancel.Cancel();
         await run;
 
