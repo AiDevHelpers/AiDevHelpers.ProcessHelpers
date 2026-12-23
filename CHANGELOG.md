@@ -16,6 +16,7 @@ All notable changes to this project are documented here.
 - README rewritten to describe the library and install from a local feed.
 
 ### Fixed
+- CI publish: the package push now finds the packed .nupkg on Windows.
 - A throwing `OnOutput` callback no longer stops output capture; it is reported in `CommandResult.OnOutputError`.
 - Invalid settings are refused before the child process starts, and a failure after start kills the process tree.
 - Cancelling a run now stops its heartbeat.
