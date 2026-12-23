@@ -34,7 +34,11 @@ public sealed record CommandRequest
     /// </summary>
     public TimeSpan? NoOutputTimeout { get; init; }
 
-    /// <summary>Called with each chunk of text as it arrives, from a reader thread. Keep it quick.</summary>
+    /// <summary>
+    /// Called with each chunk of text as it arrives, from the reader threads; stdout and stderr chunks can arrive at the
+    /// same time. Keep it quick. An exception it throws does not stop the command or the capture; the first one is
+    /// reported in <see cref="CommandResult.OnOutputError" />.
+    /// </summary>
     public Action<string>? OnOutput { get; init; }
 
     /// <summary>
@@ -74,9 +78,14 @@ public sealed record CommandResult
     /// <summary>True when <see cref="CommandRequest.NoOutputTimeout" /> elapsed without output and the process tree was killed.</summary>
     public bool Silent { get; init; }
 
+    /// <summary>True when <see cref="StdOut" /> is incomplete: over the cap, or the stream was still open when the run ended.</summary>
     public bool StdOutTruncated { get; init; }
 
+    /// <summary>The same as <see cref="StdOutTruncated" />, for <see cref="StdErr" />.</summary>
     public bool StdErrTruncated { get; init; }
+
+    /// <summary>The message of the first exception <see cref="CommandRequest.OnOutput" /> threw, else null.</summary>
+    public string? OnOutputError { get; init; }
 
     public bool Success => Launched && !TimedOut && !Silent && ExitCode == 0;
 }
@@ -92,6 +101,20 @@ public static class CommandRunner
     public static async Task<CommandResult> RunAsync(CommandRequest request, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        if (request.NoOutputTimeout is { } noOutput)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(noOutput, TimeSpan.Zero, nameof(request.NoOutputTimeout));
+        }
+
+        // Everything that can refuse a setting is built before the child starts.
+        using CancellationTokenSource timeoutSource = new();
+        // An explicit sink wins; otherwise the running tool call's sink, if any, gets the heartbeat.
+        IProgressSink? sink = request.Progress ?? ProgressContext.Current;
+        ProgressPulse? pulse = sink is null
+            ? null
+            : new ProgressPulse(sink, request.ProgressPhase ?? request.FileName, request.ProgressInterval, request.StallAfter);
+        // Throws for a timeout out of range; the clock starts again once the child is running.
+        timeoutSource.CancelAfter(request.Timeout);
 
         ProcessStartInfo info = new(request.FileName)
         {
@@ -142,125 +165,139 @@ public static class CommandRunner
             return new CommandResult { Launched = false, LaunchError = ex.Message };
         }
 
-        try
-        {
-            request.OnStarted?.Invoke(process);
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
-        {
-            // Tracking is best effort: a process that already exited cannot be recorded.
-        }
-
-        try
-        {
-            process.StandardInput.Close();
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or IOException)
-        {
-            // The child already exited.
-        }
-
-        // An explicit sink wins; otherwise the running tool call's sink, if any, gets the heartbeat.
-        IProgressSink? sink = request.Progress ?? ProgressContext.Current;
-        ProgressPulse? pulse = sink is null
-            ? null
-            : new ProgressPulse(sink, request.ProgressPhase ?? request.FileName, request.ProgressInterval, request.StallAfter);
-
-        long lastOutput = Stopwatch.GetTimestamp();
-        void Touch(string text)
-        {
-            Interlocked.Exchange(ref lastOutput, Stopwatch.GetTimestamp());
-            pulse?.Touch();
-            request.OnOutput?.Invoke(text);
-        }
-
-        Capture stdout = new(request.MaxOutputChars, Touch);
-        Capture stderr = new(request.MaxOutputChars, Touch);
-        Task readOut = stdout.ReadAsync(process.StandardOutput);
-        Task readErr = stderr.ReadAsync(process.StandardError);
-
-        // The heartbeat is best effort: a failing sink must never fail the command, so its errors are dropped here.
+        // From here the child is running: whatever goes wrong, it must not be left behind.
         using CancellationTokenSource pulseStop = new();
-        Task pulseTask = Task.CompletedTask;
-        if (pulse is not null)
-        {
-            pulseTask = Task.Run(async () =>
-            {
-                try
-                {
-                    await pulse.RunAsync(pulseStop.Token).ConfigureAwait(false);
-                }
-                catch (Exception)
-                {
-                    // The step ended, or the sink failed; either way the command goes on.
-                }
-            }, CancellationToken.None);
-        }
-
-        using CancellationTokenSource timeoutSource = new(request.Timeout);
-        using CancellationTokenSource silenceSource = new();
-        using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutSource.Token, silenceSource.Token);
-        bool timedOut = false;
-        bool silent = false;
-
-        Task watchdog = Task.CompletedTask;
-        if (request.NoOutputTimeout is { } quiet)
-        {
-            watchdog = Task.Run(async () =>
-            {
-                try
-                {
-                    while (!linked.IsCancellationRequested)
-                    {
-                        await Task.Delay(TimeSpan.FromMilliseconds(Math.Clamp(quiet.TotalMilliseconds / 4, 50, 1000)), linked.Token).ConfigureAwait(false);
-                        if (Stopwatch.GetElapsedTime(Interlocked.Read(ref lastOutput)) >= quiet)
-                        {
-                            silent = true;
-                            silenceSource.Cancel();
-                        }
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    // The run ended or was cancelled; nothing left to watch.
-                }
-            }, CancellationToken.None);
-        }
-
         try
         {
-            await process.WaitForExitAsync(linked.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            KillTree(process);
-            if (ct.IsCancellationRequested)
+            timeoutSource.CancelAfter(request.Timeout);
+            try
             {
-                throw;
+                request.OnStarted?.Invoke(process);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
+            {
+                // Tracking is best effort: a process that already exited cannot be recorded.
             }
 
-            timedOut = !silent;
+            try
+            {
+                process.StandardInput.Close();
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or IOException)
+            {
+                // The child already exited.
+            }
+
+            long lastOutput = Stopwatch.GetTimestamp();
+            string? onOutputError = null;
+            void Touch(string text)
+            {
+                Interlocked.Exchange(ref lastOutput, Stopwatch.GetTimestamp());
+                pulse?.Touch();
+                try
+                {
+                    request.OnOutput?.Invoke(text);
+                }
+                catch (Exception ex)
+                {
+                    // The caller's code: it must not stop the pipe being drained, or the child blocks.
+                    _ = Interlocked.CompareExchange(ref onOutputError, ex.Message, null);
+                }
+            }
+
+            Capture stdout = new(request.MaxOutputChars, Touch);
+            Capture stderr = new(request.MaxOutputChars, Touch);
+            Task readOut = stdout.ReadAsync(process.StandardOutput);
+            Task readErr = stderr.ReadAsync(process.StandardError);
+
+            // The heartbeat is best effort: a failing sink must never fail the command, so its errors are dropped here.
+            Task pulseTask = Task.CompletedTask;
+            if (pulse is not null)
+            {
+                pulseTask = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await pulse.RunAsync(pulseStop.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception)
+                    {
+                        // The step ended, or the sink failed; either way the command goes on.
+                    }
+                }, CancellationToken.None);
+            }
+
+            using CancellationTokenSource silenceSource = new();
+            using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutSource.Token, silenceSource.Token);
+            bool timedOut = false;
+            bool silent = false;
+
+            Task watchdog = Task.CompletedTask;
+            if (request.NoOutputTimeout is { } quiet)
+            {
+                watchdog = Task.Run(async () =>
+                {
+                    try
+                    {
+                        while (!linked.IsCancellationRequested)
+                        {
+                            await Task.Delay(TimeSpan.FromMilliseconds(Math.Clamp(quiet.TotalMilliseconds / 4, 50, 1000)), linked.Token).ConfigureAwait(false);
+                            if (Stopwatch.GetElapsedTime(Interlocked.Read(ref lastOutput)) >= quiet)
+                            {
+                                silent = true;
+                                silenceSource.Cancel();
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // The run ended or was cancelled; nothing left to watch.
+                    }
+                }, CancellationToken.None);
+            }
+
+            try
+            {
+                await process.WaitForExitAsync(linked.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                KillTree(process);
+                if (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+
+                timedOut = !silent;
+            }
+
+            await linked.CancelAsync().ConfigureAwait(false);
+            await watchdog.ConfigureAwait(false);
+            await pulseStop.CancelAsync().ConfigureAwait(false);
+            await pulseTask.ConfigureAwait(false);
+
+            // Killing the tree closes the pipes, so the readers end; the guard keeps a grandchild that
+            // inherited a pipe from holding the call open.
+            _ = await Task.WhenAny(Task.WhenAll(readOut, readErr), Task.Delay(TimeSpan.FromSeconds(5), CancellationToken.None)).ConfigureAwait(false);
+
+            return new CommandResult
+            {
+                ExitCode = timedOut || silent || !process.HasExited ? -1 : process.ExitCode,
+                StdOut = stdout.Text,
+                StdErr = stderr.Text,
+                TimedOut = timedOut,
+                Silent = silent,
+                StdOutTruncated = stdout.Truncated || !readOut.IsCompleted,
+                StdErrTruncated = stderr.Truncated || !readErr.IsCompleted,
+                OnOutputError = Volatile.Read(ref onOutputError),
+            };
         }
-
-        await linked.CancelAsync().ConfigureAwait(false);
-        await watchdog.ConfigureAwait(false);
-        await pulseStop.CancelAsync().ConfigureAwait(false);
-        await pulseTask.ConfigureAwait(false);
-
-        // Killing the tree closes the pipes, so the readers end; the guard keeps a grandchild that
-        // inherited a pipe from holding the call open.
-        _ = await Task.WhenAny(Task.WhenAll(readOut, readErr), Task.Delay(TimeSpan.FromSeconds(5), CancellationToken.None)).ConfigureAwait(false);
-
-        return new CommandResult
+        finally
         {
-            ExitCode = timedOut || silent || !process.HasExited ? -1 : process.ExitCode,
-            StdOut = stdout.Text,
-            StdErr = stderr.Text,
-            TimedOut = timedOut,
-            Silent = silent,
-            StdOutTruncated = stdout.Truncated,
-            StdErrTruncated = stderr.Truncated,
-        };
+            // Both are no-ops after a normal run. After a cancellation or a failure they end the child and the heartbeat.
+            KillTree(process);
+            await pulseStop.CancelAsync().ConfigureAwait(false);
+        }
     }
 
     private static void KillTree(Process process)
@@ -304,7 +341,6 @@ public static class CommandRunner
             {
                 while ((read = await reader.ReadAsync(buffer).ConfigureAwait(false)) > 0)
                 {
-                    onChunk?.Invoke(new string(buffer, 0, read));
                     lock (_gate)
                     {
                         int room = max - _text.Length;
@@ -322,6 +358,8 @@ public static class CommandRunner
                             Truncated = true; // keep reading and drop: the child must never block on a full pipe
                         }
                     }
+
+                    onChunk?.Invoke(new string(buffer, 0, read));
                 }
             }
             catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
