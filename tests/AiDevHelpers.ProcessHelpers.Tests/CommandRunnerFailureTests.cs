@@ -23,6 +23,11 @@ public sealed class CommandRunnerFailureTests
         public void Report(ProgressNote note) => Interlocked.Increment(ref _count);
     }
 
+    /// <summary><c>Process.Kill(entireProcessTree: true)</c> reports descendants it could not end this way.</summary>
+    [Fact]
+    public void APartlyKilledTreeDoesNotEscapeAsAnException() =>
+        Assert.True(CommandRunner.IsKillFailure(new AggregateException()));
+
     [Fact]
     public async Task AThrowingOnOutput_DoesNotStopTheCapture()
     {
