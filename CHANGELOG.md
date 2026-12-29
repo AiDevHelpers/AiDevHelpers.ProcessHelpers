@@ -16,6 +16,8 @@ All notable changes to this project are documented here.
 - README rewritten to describe the library and install from a local feed.
 
 ### Fixed
+- A process tree that can only be partly killed no longer makes a timed out or cancelled run throw.
+- Running a command no longer builds a string per output chunk without an `OnOutput` listener, or leaves a 5 second timer behind.
 - CI publish: the package push now finds the packed .nupkg on Windows.
 - A throwing `OnOutput` callback no longer stops output capture; it is reported in `CommandResult.OnOutputError`.
 - Invalid settings are refused before the child process starts, and a failure after start kills the process tree.
