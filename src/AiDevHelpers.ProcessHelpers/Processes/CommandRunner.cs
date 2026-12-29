@@ -190,13 +190,16 @@ public static class CommandRunner
 
             long lastOutput = Stopwatch.GetTimestamp();
             string? onOutputError = null;
-            void Touch(string text)
+            void Touch(char[] chunk, int length)
             {
                 Interlocked.Exchange(ref lastOutput, Stopwatch.GetTimestamp());
                 pulse?.Touch();
                 try
                 {
-                    request.OnOutput?.Invoke(text);
+                    if (request.OnOutput is { } listener)
+                    {
+                        listener(new string(chunk, 0, length));
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -278,7 +281,7 @@ public static class CommandRunner
 
             // Killing the tree closes the pipes, so the readers end; the guard keeps a grandchild that
             // inherited a pipe from holding the call open.
-            _ = await Task.WhenAny(Task.WhenAll(readOut, readErr), Task.Delay(TimeSpan.FromSeconds(5), CancellationToken.None)).ConfigureAwait(false);
+            await Task.WhenAll(readOut, readErr).WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
 
             return new CommandResult
             {
@@ -309,13 +312,16 @@ public static class CommandRunner
                 process.Kill(entireProcessTree: true);
             }
         }
-        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or NotSupportedException)
+        catch (Exception ex) when (IsKillFailure(ex))
         {
-            // Already gone.
+            // Already gone, or part of the tree refused to die.
         }
     }
 
-    private sealed class Capture(int max, Action<string>? onChunk = null)
+    /// <summary>What <see cref="Process.Kill(bool)" /> throws when there is nothing left to do about a process.</summary>
+    internal static bool IsKillFailure(Exception ex) => ex is InvalidOperationException or Win32Exception or NotSupportedException or AggregateException;
+
+    private sealed class Capture(int max, Action<char[], int>? onChunk = null)
     {
         private readonly StringBuilder _text = new();
         private readonly object _gate = new();
@@ -359,7 +365,7 @@ public static class CommandRunner
                         }
                     }
 
-                    onChunk?.Invoke(new string(buffer, 0, read));
+                    onChunk?.Invoke(buffer, read);
                 }
             }
             catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
